@@ -384,7 +384,11 @@ class CertificateSystem:
 
     def execute_recovery(self, plan: RecoveryPlan) -> RecoveryOutcome:
         with self._lock:
-            if plan not in self._issued_recovery_plans:
+            try:
+                issued_plan = isinstance(plan, RecoveryPlan) and plan in self._issued_recovery_plans
+            except TypeError:
+                issued_plan = False
+            if not issued_plan:
                 raise ValueError("Recovery plan was not issued by this system or has been modified")
             if plan.epoch != self._epoch:
                 raise ValueError("Recovery plan is stale")
