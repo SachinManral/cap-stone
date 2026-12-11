@@ -5,6 +5,7 @@ import json
 from math import isfinite
 from threading import RLock
 from typing import Any
+from weakref import WeakSet
 
 from .certificates import CertificateStore
 from .crypto import canonical_json, sha256
@@ -29,6 +30,9 @@ class CertificateSystem:
         self._recipes: dict[str, Rebuilder] = {}
         self._lock = RLock()
         self._epoch = 0
+        # Only plans issued by this engine instance may be executed. Weak keys
+        # avoid retaining abandoned plans indefinitely.
+        self._issued_recovery_plans: WeakSet[RecoveryPlan] = WeakSet()
         self.analysis_cost_units = analysis_cost_units
 
     @property
@@ -367,6 +371,7 @@ class CertificateSystem:
             affected_refs = tuple(sorted(set(report.affected)))
             steps = self._recovery_steps_for_scope(affected_refs)
             plan = RecoveryPlan(self._epoch, steps, budget_units, self.analysis_cost_units, affected_refs)
+            self._issued_recovery_plans.add(plan)
             self._journal.append("recovery_planned", asdict(plan))
             return plan
 
@@ -379,6 +384,8 @@ class CertificateSystem:
 
     def execute_recovery(self, plan: RecoveryPlan) -> RecoveryOutcome:
         with self._lock:
+            if plan not in self._issued_recovery_plans:
+                raise ValueError("Recovery plan was not issued by this system or has been modified")
             if plan.epoch != self._epoch:
                 raise ValueError("Recovery plan is stale")
             if (plan.analysis_cost_units != self.analysis_cost_units
