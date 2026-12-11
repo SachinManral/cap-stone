@@ -179,3 +179,136 @@ def test_independent_verifier_rejects_copied_facts_lie_and_stale_binding():
 
     assert len(forged_ancestry_1) == len(ancestry)
     assert all(r in ROLES for r in ROLES)
+
+
+@pytest.mark.parametrize(
+    ("field", "forged_value"),
+    [
+        ("confidence", 0.123),
+        ("confidence_origin", "forged-calibration"),
+        ("backend_id", "forged-backend"),
+        ("reasoning_summary", "Forged explanation."),
+        ("evidence_references", {"documents_available": False, "invoice_matches": True}),
+        ("reasons", ("fabricated_reason",)),
+    ],
+)
+def test_anti_circularity_rejects_forged_assessment_metadata(monkeypatch, field, forged_value):
+    """The verifier checks descriptive assessment fields as well as the decision fields."""
+    from cert_recovery.adjudication import workflow as wf_mod
+
+    original_assess = wf_mod.assess_specialist
+
+    def forged_assess(output, role, facts, binding, backend_id="synthetic-rule-agent-v1"):
+        assessment = original_assess(output, role, facts, binding, backend_id=backend_id)
+        if role == "evidence":
+            return replace(assessment, **{field: forged_value})
+        return assessment
+
+    monkeypatch.setattr(wf_mod, "assess_specialist", forged_assess)
+    with pytest.raises(
+        ValueError,
+        match="Verification failed: Independent specialist assessment payload mismatch for evidence",
+    ):
+        SpecialistCompositionAdjudication(InsuranceClaim())
+
+
+@pytest.mark.parametrize(
+    ("field", "expected_error"),
+    [
+        ("procedural_exceptions", "Procedural exceptions do not match specialist assessments"),
+        ("advisory_consensus", "Advisory consensus does not match independently derived diagnostics"),
+    ],
+)
+def test_anti_circularity_rejects_forged_composition_diagnostics(monkeypatch, field, expected_error):
+    """Audit exceptions and advisory-only metrics are bound to independently derived assessments."""
+    from cert_recovery.adjudication import workflow as wf_mod
+
+    original_compose = wf_mod.compose_specialist_assessments
+
+    def forged_compose(assessments, precedence="substantive_exclusion"):
+        result = original_compose(assessments, precedence=precedence)
+        if field == "procedural_exceptions":
+            return replace(result, procedural_exceptions=("forged:FAILED(REVIEW)",))
+        advisory = dict(result.advisory_consensus)
+        advisory["weights"] = {**advisory["weights"], "risk_agent": 999.0}
+        return replace(result, advisory_consensus=advisory)
+
+    monkeypatch.setattr(wf_mod, "compose_specialist_assessments", forged_compose)
+    with pytest.raises(ValueError, match=f"Verification failed: {expected_error}"):
+        SpecialistCompositionAdjudication(InsuranceClaim())
+
+
+def test_independent_verifier_rejects_forged_assessment_copy_in_agent_artifact(monkeypatch):
+    """The redundant specialist-assessment copy in an agent artifact is independently checked."""
+    from cert_recovery.adjudication import workflow as wf_mod
+
+    original_execute = wf_mod.InsuranceAdjudication._execute
+
+    def forged_execute(self, role, source):
+        payload = original_execute(self, role, source)
+        if role == "evidence":
+            payload["specialist_assessment"] = {
+                **payload["specialist_assessment"],
+                "confidence_origin": "forged-agent-copy",
+            }
+        return payload
+
+    monkeypatch.setattr(wf_mod.InsuranceAdjudication, "_execute", forged_execute)
+    with pytest.raises(ValueError, match="Verification failed: Agent specialist_assessment payload mismatch for evidence"):
+        SpecialistCompositionAdjudication(InsuranceClaim())
+
+
+def test_independent_verifier_rejects_forged_specialist_assessment_event(monkeypatch):
+    """A validly appended event must still carry the exact independently derived assessment."""
+    from cert_recovery.adjudication import ledger as ledger_mod
+
+    original_append = ledger_mod.EventDAG.append
+
+    def forged_append(
+        self,
+        event_type,
+        payload,
+        parents=(),
+        agent_id=None,
+        *,
+        artifact_ref=None,
+        artifact_version=None,
+    ):
+        if event_type == "specialist_assessment" and agent_id == "evidence_agent":
+            payload = {**payload, "confidence_origin": "forged-event-metadata"}
+        return original_append(
+            self,
+            event_type,
+            payload,
+            parents,
+            agent_id,
+            artifact_ref=artifact_ref,
+            artifact_version=artifact_version,
+        )
+
+    monkeypatch.setattr(ledger_mod.EventDAG, "append", forged_append)
+    with pytest.raises(ValueError, match="Verification failed: Specialist assessment event binding mismatch for evidence"):
+        SpecialistCompositionAdjudication(InsuranceClaim())
+
+
+def test_independent_verifier_rejects_unknown_round_payload_fields():
+    """composition-v1 rejects undeclared top-level fields rather than silently accepting them."""
+    from cert_recovery.models import Artifact
+
+    workflow = SpecialistCompositionAdjudication(InsuranceClaim())
+    round_node = workflow.system.latest("round")
+    forged_round = Artifact.create(
+        round_node.ref,
+        round_node.kind,
+        {**round_node.payload, "unverified_metadata": {"source": "unknown"}},
+        round_node.supports,
+        round_node.source,
+        round_node.cost_units,
+    )
+    result = independent_verifier.verify_composition_independently(
+        forged_round,
+        workflow.system.provenance(round_node.ref),
+        workflow.ledger,
+    )
+    assert not result.passed
+    assert result.reason == "Composition round payload schema mismatch"
