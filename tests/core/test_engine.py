@@ -1,5 +1,6 @@
 import copy
 import unittest
+from threading import Event, Thread, current_thread
 from dataclasses import replace
 
 from cert_recovery import ArtifactKind as K, CertificateStatus as S, CertificateSystem, VerificationResult
@@ -356,3 +357,89 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(s.certificate_status(c), S.SUPERSEDED)
         self.assertTrue(s.is_valid(latest_a.ref))
         self.assertTrue(AuditJournal.verify(s.audit_export(), s.checkpoint()))
+
+
+    def test_concurrent_dependency_change_waits_for_recovery_lock(self):
+        """A concurrent source update must serialize after an in-flight recovery."""
+        s, d, e, q, c, a = make_system()
+        rebuild_entered = Event()
+        allow_rebuild = Event()
+        mutation_attempted = Event()
+        mutation_acquired = Event()
+        mutation_finished = Event()
+        underlying_lock = s._lock
+        mutation_thread_name = "recovery-dependency-mutation"
+
+        class ObservedLock:
+            def __enter__(self):
+                is_mutation = current_thread().name == mutation_thread_name
+                if is_mutation:
+                    mutation_attempted.set()
+                underlying_lock.acquire()
+                if is_mutation:
+                    mutation_acquired.set()
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                underlying_lock.release()
+
+        s._lock = ObservedLock()
+        original_e_rebuilder = s._recipes["E"]
+
+        def pause_rebuilder(previous, supports):
+            rebuild_entered.set()
+            if not allow_rebuild.wait(timeout=5):
+                raise TimeoutError("recovery test was not released")
+            return original_e_rebuilder(previous, supports)
+
+        s._recipes["E"] = pause_rebuilder
+        plan = s.plan_recovery(s.change_dependency("D", {"value": 7}))
+        results = {}
+        errors = []
+
+        def run_recovery():
+            try:
+                results["recovery"] = s.execute_recovery(plan)
+            except Exception as error:
+                errors.append(error)
+
+        def change_dependency():
+            try:
+                results["mutation"] = s.change_dependency("D", {"value": 8})
+            except Exception as error:
+                errors.append(error)
+            finally:
+                mutation_finished.set()
+
+        recovery_thread = Thread(target=run_recovery, name="recovery-worker")
+        mutation_thread = Thread(target=change_dependency, name=mutation_thread_name)
+        recovery_thread.start()
+        self.assertTrue(rebuild_entered.wait(timeout=5))
+
+        try:
+            mutation_thread.start()
+            self.assertTrue(mutation_attempted.wait(timeout=5))
+            # The mutation has reached the shared lock but cannot acquire it
+            # while recovery is still rebuilding under that same lock.
+            self.assertFalse(mutation_acquired.is_set())
+            self.assertEqual(s.latest("D").payload, {"value": 7})
+        finally:
+            allow_rebuild.set()
+            recovery_thread.join(timeout=5)
+            if mutation_thread.ident is not None:
+                mutation_thread.join(timeout=5)
+
+        self.assertFalse(recovery_thread.is_alive())
+        self.assertFalse(mutation_thread.is_alive())
+        self.assertFalse(errors)
+        self.assertTrue(mutation_acquired.is_set())
+        self.assertTrue(mutation_finished.is_set())
+        self.assertEqual(results["recovery"].status, "COMPLETE")
+        self.assertEqual(s.latest("D").payload, {"value": 8})
+        # The later mutation correctly invalidates the recovery result.
+        self.assertFalse(s.is_valid(s.latest("A").ref))
+
+        resumed = s.execute_recovery(s.plan_pending_recovery())
+        self.assertEqual(resumed.status, "COMPLETE")
+        self.assertEqual(s.latest("Q").payload, {"value": 8})
+        self.assertTrue(s.is_valid(s.latest("A").ref))
