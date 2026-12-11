@@ -352,10 +352,31 @@ class CertificateSystem:
             )
             for ref in current
         }
-        order = self._graph.topological_order(
-            current,
-            lambda ref: (-priorities[ref], self._graph.get(ref).cost_units, str(ref)),
-        )
+        # Rebuilders bind supports to the latest version of each logical ID.
+        # Use those same bindings for recovery ordering: historical support refs
+        # can otherwise let a dependent run before an invalid latest support.
+        remaining: dict[Ref, set[Ref]] = {}
+        for ref in current:
+            dependencies = set()
+            for support in self._graph.get(ref).supports:
+                latest_support = self._graph.latest_ref(support.artifact_id)
+                if latest_support in current:
+                    dependencies.add(latest_support)
+            remaining[ref] = dependencies
+
+        order: list[Ref] = []
+        while remaining:
+            ready = sorted(
+                (ref for ref, dependencies in remaining.items() if not dependencies),
+                key=lambda ref: (-priorities[ref], self._graph.get(ref).cost_units, str(ref)),
+            )
+            if not ready:
+                raise ValueError("Dependency cycle")
+            selected = ready[0]
+            order.append(selected)
+            del remaining[selected]
+            for dependencies in remaining.values():
+                dependencies.discard(selected)
         return tuple(
             RecoveryStep(ref, self._graph.get(ref).kind, self._graph.get(ref).cost_units, priorities[ref])
             for ref in order
