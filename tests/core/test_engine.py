@@ -266,3 +266,93 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(AuditJournal.verify(original[:-1]))
         self.assertFalse(AuditJournal.verify(original[:-1], checkpoint))
         self.assertEqual(s.audit_export(), original)
+
+
+    def test_partial_recovery_resumes_after_transient_rebuilder_failure(self):
+        """A failed step must leave prior work safe and allow the remaining work to resume."""
+        s, d, e, q, c, a = make_system()
+        original_q_rebuilder = s._recipes["Q"]
+        calls = 0
+
+        def fail_once(previous, supports):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated transient interruption")
+            return original_q_rebuilder(previous, supports)
+
+        s._recipes["Q"] = fail_once
+        report = s.change_dependency("D", {"value": 7})
+        first = s.execute_recovery(s.plan_recovery(report))
+
+        self.assertEqual(first.status, "PARTIAL")
+        self.assertEqual(first.restored, (s.latest("E").ref,))
+        self.assertEqual(s.latest("E").payload, {"value": 7})
+        self.assertEqual(s.latest("Q").ref, q)
+        self.assertEqual(dict(first.blocked)["Q"], "simulated transient interruption")
+        self.assertFalse(s.is_valid(s.latest("A").ref))
+
+        resumed = s.execute_recovery(s.plan_pending_recovery())
+
+        self.assertEqual(resumed.status, "COMPLETE")
+        self.assertEqual(calls, 2)
+        latest_e = s.latest("E")
+        latest_q = s.latest("Q")
+        latest_c = s.latest("C")
+        latest_a = s.latest("A")
+        self.assertEqual(latest_e.payload, {"value": 7})
+        self.assertEqual(latest_q.payload, {"value": 7})
+        self.assertEqual(latest_q.supports, (latest_e.ref,))
+        self.assertEqual(s.certificate(latest_c.ref).subject, latest_q.ref)
+        self.assertEqual(latest_a.supports, (latest_c.ref,))
+        self.assertTrue(s.is_valid(latest_a.ref))
+        self.assertTrue(AuditJournal.verify(s.audit_export(), s.checkpoint()))
+
+    def test_repeated_source_changes_after_partial_recovery_use_latest_lineage(self):
+        """A later invalidation must supersede any intermediate partial restoration."""
+        s, d, e, q, c, a = make_system()
+        original_q_rebuilder = s._recipes["Q"]
+        calls = 0
+
+        def fail_once(previous, supports):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated transient interruption")
+            return original_q_rebuilder(previous, supports)
+
+        s._recipes["Q"] = fail_once
+        interrupted = s.execute_recovery(
+            s.plan_recovery(s.change_dependency("D", {"value": 5}))
+        )
+        self.assertEqual(interrupted.status, "PARTIAL")
+        partially_restored_e = s.latest("E").ref
+        self.assertEqual(s.artifact(partially_restored_e).payload, {"value": 5})
+
+        latest_report = None
+        for value in (6, 7, 8):
+            latest_report = s.change_dependency("D", {"value": value})
+
+        self.assertIsNotNone(latest_report)
+        self.assertFalse(s.is_valid(partially_restored_e))
+        # Historical versions remain immutable even after a subsequent invalidation.
+        self.assertEqual(s.artifact(partially_restored_e).payload, {"value": 5})
+
+        outcome = s.execute_recovery(s.plan_recovery(latest_report))
+
+        self.assertEqual(outcome.status, "COMPLETE")
+        latest_d = s.latest("D")
+        latest_e = s.latest("E")
+        latest_q = s.latest("Q")
+        latest_c = s.latest("C")
+        latest_a = s.latest("A")
+        self.assertEqual(latest_d.payload, {"value": 8})
+        self.assertEqual(latest_e.payload, {"value": 8})
+        self.assertEqual(latest_e.supports, (latest_d.ref,))
+        self.assertEqual(latest_q.payload, {"value": 8})
+        self.assertEqual(latest_q.supports, (latest_e.ref,))
+        self.assertEqual(s.certificate(latest_c.ref).subject, latest_q.ref)
+        self.assertEqual(latest_a.supports, (latest_c.ref,))
+        self.assertEqual(s.certificate_status(c), S.SUPERSEDED)
+        self.assertTrue(s.is_valid(latest_a.ref))
+        self.assertTrue(AuditJournal.verify(s.audit_export(), s.checkpoint()))
