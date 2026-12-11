@@ -467,11 +467,26 @@ def verify_composition_independently(
             expected_assessments[role] = expected_spec
 
             actual_spec = assessments_in_payload.get(role)
+            if not isinstance(actual_spec, dict) or set(actual_spec) != set(expected_spec):
+                return VerificationResult(False, f"Independent specialist assessment payload mismatch for {role}")
+
+            # Preserve the existing diagnostic for decision-bearing field failures.
             if (
-                not isinstance(actual_spec, dict)
-                or set(actual_spec) != set(expected_spec)
-                or canonical_json(actual_spec) != canonical_json(expected_spec)
+                actual_spec.get("role") != expected_spec["role"]
+                or actual_spec.get("contract_version") != expected_spec["contract_version"]
+                or actual_spec.get("obligation_name") != expected_spec["obligation_name"]
+                or actual_spec.get("obligation_result") != expected_spec["obligation_result"]
+                or actual_spec.get("rule_consequence") != expected_spec["rule_consequence"]
+                or actual_spec.get("validation_status") != expected_spec["validation_status"]
+                or actual_spec.get("input_binding") != expected_spec["input_binding"]
             ):
+                return VerificationResult(False, f"Independent obligation/binding verification failed for {role}")
+            if (
+                actual_spec.get("validation_score") != expected_spec["validation_score"]
+                or actual_spec.get("fault_score") != expected_spec["fault_score"]
+            ):
+                return VerificationResult(False, f"Validation/fault score mismatch for {role}")
+            if canonical_json(actual_spec) != canonical_json(expected_spec):
                 return VerificationResult(False, f"Independent specialist assessment payload mismatch for {role}")
 
             # The agent artifact and its provenance event carry the same assessment
