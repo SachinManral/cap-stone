@@ -8,7 +8,7 @@ ledger against the frozen `composition-v1` specification.
 """
 from __future__ import annotations
 
-from math import isfinite
+from math import fsum, isfinite, log
 from typing import Any
 
 from ..crypto import canonical_json
@@ -85,22 +85,86 @@ def _evaluate_spec_rule(role: str, facts: dict[str, Any]) -> str:
     raise ValueError(f"Unknown role: {role}")
 
 
-def _derive_obligation_from_authoritative_source(
+def _derive_specialist_assessment(
     raw_output: Any,
     role: str,
     authoritative_facts: dict[str, Any],
     authoritative_binding: dict[str, Any],
-) -> tuple[str, str, str, str]:
-    """Independently derive (short_status, obligation_result, rule_consequence, validation_status)."""
-    expected_rule = EXPECTED_ROLE_CONTRACTS[role][0]
+) -> tuple[str, dict[str, Any]]:
+    """Derive the complete assessment record independently from trusted source facts.
+
+    The returned short status (SAT/FAIL/UNK) drives the truth table. The record
+    mirrors every serialized SpecialistAssessment field so descriptive metadata
+    cannot be forged while leaving the decision-relevant fields unchanged.
+    """
+    expected_rule, obligation_name, _ = EXPECTED_ROLE_CONTRACTS[role]
+    default_backend = "synthetic-rule-agent-v1"
+
+    def record(
+        *,
+        obligation_result: str,
+        rule_consequence: str,
+        validation_status: str,
+        confidence: float,
+        confidence_origin: Any,
+        backend_id: str,
+        reasoning_summary: str,
+        evidence_references: dict[str, Any],
+        reasons: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        valid = validation_status == "VALID"
+        return {
+            "role": role,
+            "contract_version": expected_rule,
+            "obligation_name": obligation_name,
+            "obligation_result": obligation_result,
+            "rule_consequence": rule_consequence,
+            "evidence_references": evidence_references,
+            "input_binding": authoritative_binding,
+            "validation_status": validation_status,
+            "validation_score": 1.0 if valid else 0.0,
+            "fault_score": 0.0 if valid else 1.0,
+            "confidence": confidence,
+            "confidence_origin": confidence_origin,
+            "backend_id": backend_id,
+            "reasoning_summary": reasoning_summary,
+            "reasons": list(reasons),
+        }
 
     if not isinstance(raw_output, dict) or "execution_error" in raw_output:
-        return "UNK", "UNCERTAIN", "REVIEW", "FAILED"
+        error_name = (
+            raw_output.get("execution_error", "unstructured_output")
+            if isinstance(raw_output, dict)
+            else "non_dict_output"
+        )
+        backend_id = str(raw_output.get("backend", default_backend)) if isinstance(raw_output, dict) else default_backend
+        return "UNK", record(
+            obligation_result="UNCERTAIN",
+            rule_consequence="REVIEW",
+            validation_status="FAILED",
+            confidence=0.0,
+            confidence_origin="execution_failure",
+            backend_id=backend_id,
+            reasoning_summary=f"Specialist output failed execution: {error_name}",
+            evidence_references={},
+            reasons=("malformed_or_failed_output", f"error:{error_name}"),
+        )
 
     conf = raw_output.get("confidence")
     if type(conf) not in (int, float) or not isfinite(conf) or not (0.0 <= conf <= 1.0):
-        return "UNK", "UNCERTAIN", "REVIEW", "FAILED"
+        return "UNK", record(
+            obligation_result="UNCERTAIN",
+            rule_consequence="REVIEW",
+            validation_status="FAILED",
+            confidence=0.0,
+            confidence_origin="schema_error",
+            backend_id=str(raw_output.get("backend", default_backend)),
+            reasoning_summary="Specialist output failed confidence schema parsing.",
+            evidence_references={},
+            reasons=("malformed_or_failed_output", "invalid_confidence"),
+        )
 
+    confidence = float(conf)
     decision = raw_output.get("decision")
     if (
         decision not in DECISIONS
@@ -111,26 +175,138 @@ def _derive_obligation_from_authoritative_source(
         or not isinstance(raw_output.get("evidence"), dict)
         or not isinstance(raw_output.get("rule_references"), list)
     ):
-        return "UNK", "UNCERTAIN", "REVIEW", "FAILED"
+        return "UNK", record(
+            obligation_result="UNCERTAIN",
+            rule_consequence="REVIEW",
+            validation_status="FAILED",
+            confidence=confidence,
+            confidence_origin="schema_error",
+            backend_id=str(raw_output.get("backend", default_backend)),
+            reasoning_summary="Specialist output failed structural schema parsing.",
+            evidence_references={},
+            reasons=("malformed_or_failed_output", "invalid_structured_schema"),
+        )
 
-    if (
-        decision not in EXPECTED_PERMITTED_CONSEQUENCES[role]
-        or raw_output.get("input_reference") != authoritative_binding
-        or raw_output.get("evidence") != authoritative_facts
-        or raw_output.get("rule_references") != [expected_rule]
-        or decision != _evaluate_spec_rule(role, authoritative_facts)
-    ):
-        return "UNK", "UNCERTAIN", "REVIEW", "INVALID"
+    reasons: list[str] = []
+    if decision not in EXPECTED_PERMITTED_CONSEQUENCES[role]:
+        reasons.append(f"impossible_role_consequence:{decision}_not_permitted_for_{role}")
+    if raw_output.get("input_reference") != authoritative_binding:
+        reasons.append("stale_or_unbound_input")
+    if raw_output.get("evidence") != authoritative_facts:
+        reasons.append("evidence_mismatch")
+    if raw_output.get("rule_references") != [expected_rule]:
+        reasons.append("rule_mismatch")
+    if decision != _evaluate_spec_rule(role, authoritative_facts):
+        reasons.append("decision_conflicts_with_rule")
+
+    confidence_origin: Any = "authored-uncalibrated"
+    uncertainty = raw_output.get("uncertainty")
+    if isinstance(uncertainty, dict) and "calibration" in uncertainty:
+        confidence_origin = uncertainty["calibration"]
+
+    backend_id = str(raw_output.get("backend", default_backend))
+    if reasons:
+        if confidence >= 0.95:
+            reasons.append("high_confidence_invalid_output")
+        return "UNK", record(
+            obligation_result="UNCERTAIN",
+            rule_consequence="REVIEW",
+            validation_status="INVALID",
+            confidence=confidence,
+            confidence_origin=confidence_origin,
+            backend_id=backend_id,
+            reasoning_summary=raw_output.get("reasoning_summary", ""),
+            evidence_references=raw_output.get("evidence", {}),
+            reasons=tuple(reasons),
+        )
 
     if role == "policy":
         if decision == "APPROVE":
-            return "SAT", "SATISFIED", "APPROVE", "VALID"
-        return "FAIL", "FAILED", "REJECT", "VALID"
+            short_status, obligation_result, rule_consequence = "SAT", "SATISFIED", "APPROVE"
+        else:
+            short_status, obligation_result, rule_consequence = "FAIL", "FAILED", "REJECT"
+    elif decision == "APPROVE":
+        short_status, obligation_result, rule_consequence = "SAT", "SATISFIED", "APPROVE"
+    else:
+        short_status, obligation_result, rule_consequence = "FAIL", "FAILED", "REVIEW"
 
-    if decision == "APPROVE":
-        return "SAT", "SATISFIED", "APPROVE", "VALID"
-    return "FAIL", "FAILED", "REVIEW", "VALID"
+    return short_status, record(
+        obligation_result=obligation_result,
+        rule_consequence=rule_consequence,
+        validation_status="VALID",
+        confidence=confidence,
+        confidence_origin=confidence_origin,
+        backend_id=backend_id,
+        reasoning_summary=raw_output["reasoning_summary"],
+        evidence_references=raw_output["evidence"],
+    )
 
+
+def _expected_advisory_consensus(
+    assessments: dict[str, dict[str, Any]],
+    composed_decision: str,
+) -> dict[str, Any]:
+    """Recompute the non-authoritative diagnostic without importing the voter."""
+    role_by_agent = {f"{role}_agent": role for role in ROLES}
+    weights: dict[str, float] = {}
+    vote_decisions: dict[str, str] = {}
+
+    for agent_id in sorted(role_by_agent):
+        assessment = assessments[role_by_agent[agent_id]]
+        if assessment["validation_status"] == "FAILED":
+            vote_decisions[agent_id] = "REVIEW"
+            confidence = 0.0
+        else:
+            vote_decisions[agent_id] = assessment["rule_consequence"]
+            confidence = assessment["confidence"]
+        weights[agent_id] = (
+            confidence
+            * assessment["validation_score"]
+            * (1.0 - assessment["fault_score"])
+        )
+
+    totals = {
+        decision: fsum(
+            weights[agent_id]
+            for agent_id in sorted(weights)
+            if vote_decisions[agent_id] == decision
+        )
+        for decision in DECISIONS
+    }
+    total_weight = fsum(totals.values())
+    winners = [decision for decision in DECISIONS if totals[decision] == max(totals.values())]
+    diagnostic_candidate = (
+        winners[0] if total_weight and len(winners) == 1 else "REVIEW"
+    )
+    shares = [weight / total_weight for weight in totals.values() if weight] if total_weight else []
+    vote_entropy = -fsum(p * log(p) for p in shares)
+
+    return {
+        "diagnostic_candidate": diagnostic_candidate,
+        "weights": weights,
+        "totals": totals,
+        "total_weight": total_weight,
+        "abstained": not total_weight or len(winners) != 1,
+        "vote_entropy": vote_entropy,
+        "role_authority": "ADVISORY_DIAGNOSTIC_ONLY",
+        "overrode_decision": False,
+        "method": "confidence-weighted-advisory-diagnostic-v1",
+        "agreed_with_composed": diagnostic_candidate == composed_decision,
+    }
+
+
+def _event_artifact_binding_matches(event: dict[str, Any], ref: Any, *, required: bool) -> bool:
+    """Check event-to-artifact metadata when the EventDAG format carries it.
+
+    Signed EventDAG records must bind the exact artifact reference and version.
+    The legacy unsigned record format omits both fields, so it remains supported;
+    partially populated or mismatched metadata is rejected in either format.
+    """
+    event_ref = event.get("artifact_ref")
+    event_version = event.get("artifact_version")
+    if event_ref is None and event_version is None:
+        return not required
+    return event_ref == str(ref) and event_version == ref.to_dict()
 
 def _expected_composition_decision(
     obligations: dict[str, str],
@@ -175,8 +351,9 @@ def verify_composition_independently(
     2. Authoritative payload hashes (artifact integrity_valid, input bindings, EventDAG)
     3. Support references (declared DAG edges and EventDAG causal parent links)
     4. Rule specification version (role rules, composition-v1 contract, rule_references)
-    5. Validated obligation statuses (SAT/FAIL/UNK derived from authoritative facts)
-    6. Permitted final decision and gate under the configured precedence rules
+    5. Complete specialist assessment records, including diagnostic metadata
+    6. EventDAG provenance, procedural exceptions and advisory diagnostics
+    7. Permitted final decision and gate under the configured precedence rules
     """
     if precedence not in SUPPORTED_PRECEDENCE:
         return VerificationResult(False, f"Unsupported precedence mode: {precedence}")
@@ -203,6 +380,23 @@ def verify_composition_independently(
             agent_nodes.append(agent_node)
 
         subject_payload = subject.payload
+        expected_round_fields = {
+            "contract_version",
+            "mode",
+            "precedence",
+            "decision",
+            "gate",
+            "specialist_assessments",
+            "advisory_consensus",
+            "procedural_exceptions",
+            "node_type",
+            "rule_references",
+            "provenance_reference",
+        }
+        if set(subject_payload) != expected_round_fields:
+            return VerificationResult(False, "Composition round payload schema mismatch")
+        if subject_payload.get("mode") != "specialist-composition" or subject_payload.get("node_type") != "specialist-composition":
+            return VerificationResult(False, "Composition round mode/node_type mismatch")
         if subject_payload.get("contract_version") != EXPECTED_CONTRACT_VERSION:
             return VerificationResult(False, "Composition contract version mismatch")
         if subject_payload.get("precedence") != precedence:
@@ -224,10 +418,11 @@ def verify_composition_independently(
             return VerificationResult(False, "Malformed specialist_assessments map")
 
         short_obligations: dict[str, str] = {}
+        expected_assessments: dict[str, dict[str, Any]] = {}
         agent_prov_refs: list[str] = []
 
         for role, agent_node in zip(ROLES, agent_nodes):
-            expected_rule, expected_obligation_name, expected_fact_keys = EXPECTED_ROLE_CONTRACTS[role]
+            expected_rule, _, expected_fact_keys = EXPECTED_ROLE_CONTRACTS[role]
 
             # 1 & 3: Support reference must bind exactly to facts:<role> DEPENDENCY in ancestry
             if len(agent_node.supports) != 1 or agent_node.supports[0].artifact_id != f"facts:{role}":
@@ -262,44 +457,65 @@ def verify_composition_independently(
                 return VerificationResult(False, f"Agent payload evidence differs from authoritative source for {role}")
 
             # 5: Derive obligation status independently from raw_output + authoritative facts/binding
-            short_status, exp_ob_res, exp_conseq, exp_val_status = _derive_obligation_from_authoritative_source(
+            short_status, expected_spec = _derive_specialist_assessment(
                 agent_payload.get("raw_output"),
                 role,
                 authoritative_facts,
                 authoritative_binding,
             )
             short_obligations[role] = short_status
+            expected_assessments[role] = expected_spec
 
             actual_spec = assessments_in_payload.get(role)
-            if not isinstance(actual_spec, dict):
-                return VerificationResult(False, f"Missing specialist assessment entry for {role}")
+            if not isinstance(actual_spec, dict) or set(actual_spec) != set(expected_spec):
+                return VerificationResult(False, f"Independent specialist assessment payload mismatch for {role}")
+
+            # Preserve the existing diagnostic for decision-bearing field failures.
             if (
-                actual_spec.get("role") != role
-                or actual_spec.get("contract_version") != expected_rule
-                or actual_spec.get("obligation_name") != expected_obligation_name
-                or actual_spec.get("obligation_result") != exp_ob_res
-                or actual_spec.get("rule_consequence") != exp_conseq
-                or actual_spec.get("validation_status") != exp_val_status
-                or actual_spec.get("input_binding") != authoritative_binding
+                actual_spec.get("role") != expected_spec["role"]
+                or actual_spec.get("contract_version") != expected_spec["contract_version"]
+                or actual_spec.get("obligation_name") != expected_spec["obligation_name"]
+                or actual_spec.get("obligation_result") != expected_spec["obligation_result"]
+                or actual_spec.get("rule_consequence") != expected_spec["rule_consequence"]
+                or actual_spec.get("validation_status") != expected_spec["validation_status"]
+                or actual_spec.get("input_binding") != expected_spec["input_binding"]
             ):
                 return VerificationResult(False, f"Independent obligation/binding verification failed for {role}")
-
-            # Verify expected validation/fault scores
-            exp_val_score = 1.0 if exp_val_status == "VALID" else 0.0
-            exp_fault_score = 0.0 if exp_val_status == "VALID" else 1.0
-            if actual_spec.get("validation_score") != exp_val_score or actual_spec.get("fault_score") != exp_fault_score:
+            if (
+                actual_spec.get("validation_score") != expected_spec["validation_score"]
+                or actual_spec.get("fault_score") != expected_spec["fault_score"]
+            ):
                 return VerificationResult(False, f"Validation/fault score mismatch for {role}")
+            if canonical_json(actual_spec) != canonical_json(expected_spec):
+                return VerificationResult(False, f"Independent specialist assessment payload mismatch for {role}")
 
-            # Verify agent EventDAG provenance chain reaches authoritative source hash
+            # The agent artifact and its provenance event carry the same assessment
+            # for operator inspection. Verify both copies instead of trusting them.
+            if canonical_json(agent_payload.get("specialist_assessment")) != canonical_json(expected_spec):
+                return VerificationResult(False, f"Agent specialist_assessment payload mismatch for {role}")
+
+            # Verify the exact assessment event, not merely the existence of an event
+            # with the expected type somewhere in the ancestry.
             prov_ref = agent_payload.get("provenance_reference")
             if prov_ref not in events_by_hash:
                 return VerificationResult(False, f"Missing agent provenance event for {role}")
             agent_event = events_by_hash[prov_ref]
-            if agent_event.get("event_type") != "specialist_assessment":
-                return VerificationResult(False, f"Invalid agent provenance event type for {role}")
+            if (
+                agent_event.get("event_type") != "specialist_assessment"
+                or agent_event.get("agent_id") != f"{role}_agent"
+                or not _event_artifact_binding_matches(
+                    agent_event, agent_node.ref, required=getattr(ledger, "signer", None) is not None
+                )
+                or canonical_json(agent_event.get("payload")) != canonical_json(expected_spec)
+            ):
+                return VerificationResult(False, f"Specialist assessment event binding mismatch for {role}")
+
             trace = ledger.trace(prov_ref)
             if not any(
                 e.get("event_type") == "input_received"
+                and _event_artifact_binding_matches(
+                    e, source_node.ref, required=getattr(ledger, "signer", None) is not None
+                )
                 and e.get("payload", {}).get("binding") == authoritative_binding
                 for e in trace
             ):
@@ -307,6 +523,9 @@ def verify_composition_independently(
             if not any(
                 e.get("event_type") == "agent_output"
                 and e.get("agent_id") == f"{role}_agent"
+                and _event_artifact_binding_matches(
+                    e, agent_node.ref, required=getattr(ledger, "signer", None) is not None
+                )
                 and e.get("payload") == agent_payload.get("raw_output")
                 for e in trace
             ):
@@ -326,9 +545,22 @@ def verify_composition_independently(
                 f"Composition gate mismatch: got {subject_payload.get('gate')}, expected {exp_gate}",
             )
 
+        expected_exceptions = [
+            f"{role}:{expected_assessments[role]['obligation_result']}({expected_assessments[role]['rule_consequence']})"
+            for role in ("evidence", "risk", "compliance")
+            if expected_assessments[role]["obligation_result"] != "SATISFIED"
+        ]
+        if subject_payload.get("procedural_exceptions") != expected_exceptions:
+            return VerificationResult(False, "Procedural exceptions do not match specialist assessments")
+
+        expected_advisory = _expected_advisory_consensus(expected_assessments, exp_decision)
         advisory = subject_payload.get("advisory_consensus")
-        if isinstance(advisory, dict) and advisory.get("overrode_decision") is not False:
-            return VerificationResult(False, "Advisory consensus claimed decision override")
+        if (
+            not isinstance(advisory, dict)
+            or set(advisory) != set(expected_advisory)
+            or canonical_json(advisory) != canonical_json(expected_advisory)
+        ):
+            return VerificationResult(False, "Advisory consensus does not match independently derived diagnostics")
 
         # Verify composition event in EventDAG matches subject payload and agent provenance parents
         comp_prov_ref = subject_payload.get("provenance_reference")
