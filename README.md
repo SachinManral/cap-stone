@@ -1,191 +1,161 @@
-# Certificate Recovery
+# Verifiable Multi-Agent Adjudication with Cryptographic Provenance
 
-## What is this project?
+**`certificate-recovery`** is a Python verification kernel for fault-tolerant multi-agent decision workflows. It combines deterministic rule gating, independent verification against source data, Ed25519-signed causal audit logs, and dependency-aware selective recovery so updated inputs recompute only affected steps.
 
-This final-year project explores how software agents can make decisions without
-blindly trusting each other. An **agent** is a program with a specific job, such
-as checking an insurance policy. We check their results, record the supporting
-evidence, and rebuild only affected work after failures or changes. Today's demo
-uses fixed-rule simulators; independent AI models are planned.
+---
 
-## The Problem
+## Why This Exists
 
-One wrong or compromised agent could mislead the others reviewing an insurance
-claim, causing an unfair approval or rejection. We want to catch those mistakes,
-explain decisions, and recover without repeating valid work.
+Multi-agent LLM and ML pipelines commonly fail in high-stakes workflows for three reasons:
 
-## What We Are Building
+- **Stale decisions:** When a single input record changes later, cached approvals or downstream summaries from an earlier version can be replayed against outdated facts.
+- **Unverified agent outputs:** Free-form model outputs, crashed calls, or majority voting across unrelated checks can let one error or faulty agent approve a request that violates a core rule.
+- **Costly full restarts:** Fixing one changed field normally forces the entire pipeline to re-run from scratch, wasting API calls and compute.
+
+This project draws a strict boundary between **untrusted model proposals** and **authoritative host verification**. AI/ML backends only propose structured role assessments, while deterministic host code validates schemas, enforces domain rules, signs provenance records, and manages incremental updates.
+
+---
+
+## Key Features
+
+- **Dependency-aware certificate invalidation and targeted recovery:** `CertificateSystem` tracks exact `(artifact_id, version, content_hash)` bindings. Editing a single fact invalidates only dependent branches while keeping unaffected specialist certificates valid.
+- **Independent verification & fault-tolerant adjudication:** Four role-isolated specialists (`policy`, `evidence`, `risk`, `compliance`) evaluate separate obligations, and `independent_verifier` re-derives every decision directly from stored source ancestry before commit. Malformed, timed-out, stale, or rule-conflicting outputs fall back safely to `REVIEW` instead of `APPROVE`.
+- **Ed25519 signed causal provenance & tamper detection:** Every input mutation, specialist output, recovery event, certificate state transition, and final decision is stored in a SHA-256 content-addressed `EventDAG` signed with Ed25519 keys alongside a `checkpoint.json` anchor.
+- **Benchmark evaluation suite & offline reproducibility:** Includes the curated synthetic benchmark under [datasets/benchmark_v1/](datasets/benchmark_v1/), comparative baselines (`FULL_DET`, voting, policy-veto, single-agent, and LLM-as-a-judge harnesses), and `run_all.py` for deterministic offline regeneration.
+
+---
+
+## Repository Structure
 
 ```text
-Insurance claim
-      ↓
-Policy, evidence, risk and compliance agents
-      ↓
-Check evidence, rules and confidence
-      ↓
-Flag faulty results and exclude invalid votes
-      ↓
-Combine valid votes and apply mandatory rules
-      ↓
-Record the decision and its supporting history
-      ↓
-If something fails or changes, rebuild only affected work
+.
+|-- config/                         # Model pins and evaluation settings
+|-- data/examples/                  # Sample JSONL schemas for dependency pairs and workflows
+|-- datasets/
+|   |-- benchmark_v1/               # Synthetic claim splits, update paths, and SHA-256 manifest
+|   `-- blind_external_template.json
+|-- docs/                           # Architecture, decision spec, evaluation protocol, and model notes
+|-- results/                        # Local evaluation and benchmark outputs (gitignored working dir)
+|-- scripts/                        # CLI scripts for tamper tests, replay tests, audits, and benchmarks
+|-- src/cert_recovery/              # Core DAG certificate engine, adjudication workflow, and oracle modules
+|-- tests/                          # Unit, adjudication, core, ML pipeline, and remote contract suites
+|-- pyproject.toml                  # Package metadata and optional dependency extras
+`-- run_all.py                      # Offline reproducibility entry point
 ```
 
-Confidence influences the proposed decision, but cannot override required rules.
-When the proposal conflicts with those rules, the system returns **REVIEW**.
+---
 
-## Why This Is Different
+## Quick Start & Setup
 
-- **Several roles:** separate checks for coverage, documents, risk and compliance.
-- **Checked votes:** use confidence and validation, rather than just counting votes.
-- **Deliberate failure testing:** simulate wrong, misleading and broken outputs.
-- **Traceable history:** link decisions to evidence and detect edits to saved records.
-- **Selective recovery:** reuse valid work instead of restarting everything.
+Requires **Python 3.11+**. The core engine requires only `PyYAML` and `cryptography`.
 
-## Current Implementation
-
-- Four insurance agents returning structured decisions, confidence, evidence and rule references.
-- Confidence-weighted voting and preliminary fault detection across six simulated failure modes.
-- Linked records of rules, inputs, agent actions, votes and decisions, with tamper checks.
-- Versioned verification records and repeatable recovery of affected work.
-- A simple majority-vote baseline and offline experiments with configurable fault rates.
-
-## Current Status
-
-This is a research project still under development, not a production insurance service.
-
-### Implemented
-
-The features above run offline and have behavioral tests.
-
-### Prototype / In Progress
-
-- Agents are **deterministic simulators**: the same facts produce the same rule-based answer.
-- Confidence values are manually assigned, not yet calibrated (checked against observed accuracy).
-- Fault detection checks explicit rules; it does not establish malicious intent.
-- Some coverage exclusions return REVIEW rather than an automatic rejection.
-- Tamper checks need a trusted saved checkpoint; replacing both the history and checkpoint defeats them.
-
-### Future Work
-
-Formal Byzantine fault-tolerance guarantees (proofs about behavior despite faulty
-or malicious agents) remain future work. **Robustness at 40% adversarial
-interference is a research target, not a proven result.**
-
-## Example
-
-A synthetic **₹50,000** hospitalization claim has a **₹100,000** policy limit.
-Coverage, waiting period, documents, risk and identity checks pass. The agents
-recommend approval and the system records APPROVE.
-
-If the risk agent fails, its output is excluded. Once the failure is cleared,
-recovery reruns it and updates decision records, reusing the other three agents' work.
-
-## Technical Overview
-
-The core uses **Python 3.11+ and PyYAML**. JSON records hold exact artifact versions
-and their dependencies. A certificate records that a registered verification rule
-passed; final decisions require valid supporting certificates.
-
-SHA-256 hashes provide digital fingerprints for the audit chain and **event DAG**,
-a graph linking events to their contributors. These support tamper checks and
-rule tracing, not complete causal inference.
-
-Optional model advice uses exact input versions and hashes: stale advice is
-rejected, and unavailable or ambiguous advice is ignored. Confidence cannot issue
-certificates, authorize decisions or establish dependencies by itself.
-
-The system runs in memory in a trusted process. Callers supply source changes and
-dependencies. There is no durable storage, distributed transaction or real external
-claim-processing action; remote model weights and broader performance remain unverified.
-
-## Running the Project
-
-Run from the repository root. On Windows, use `py -3` instead of `python` if needed.
+### 1. Clone and install
 
 ```sh
+git clone https://github.com/Its-soul/cap-stone.git
+cd cap-stone
 python -m venv .venv
-# Activate: Windows PowerShell .\.venv\Scripts\Activate.ps1
-# Activate: macOS/Linux source .venv/bin/activate
-python -m pip install -e .
-python -m pip install -r requirements-test.txt
 ```
 
-Run the insurance, failure, tamper-detection, recovery and comparison demos:
+Activate the virtual environment and install the package with test dependencies:
 
-```sh
-python scripts/run_insurance_prototype.py
-```
-
-Run the small synthetic experiment:
-
-```sh
-python scripts/run_insurance_prototype.py --experiments --trials 20 --seed 42
-```
-
-Add `--output path/to/new.json` to save records without overwriting files.
-These offline commands neither enable V3 nor call remote models.
-
-For the optional remote client and its offline test dependencies:
-
-```sh
-python -m pip install -e ".[remote]"
-python run_baseline.py --help
-```
-
-The help command submits nothing. PyTorch/Transformers are optional and only
-needed for model workflows; see [model setup](docs/MODEL.md).
-
-## Tests
-
-The [recorded milestone validation](docs/RESEARCH_PROTOTYPE.md#validation-record-and-reproducible-checkpoint)
-reports **352 passed, 1 skipped and 75 subtests passed**, including 48 insurance
-tests, 8 ablation tests, 9 provenance/recovery tests, 9 model agent tests, and 7 harness validation tests.
-
-```sh
-python -m pytest tests -q
-python -m pytest tests/test_insurance_adjudication.py -q
-python -m pytest tests/test_ablation_study.py -q
-python -m pytest tests/test_provenance_recovery_integrity.py -q
-python -m pytest tests/test_model_agent.py -q
-python -m pytest tests/test_harness_repaired_validation.py -q
-python scripts/validate_preparation.py
-```
-
-Run the 8-arm factorial offline ablation study:
-
-```sh
-python scripts/run_insurance_ablation.py --suite extended --seeds 42 101 2024 --output results/ablation/my_ablation.json
-```
-
-Most V2 tests use mocks, without model weights. The optional private-checkpoint
-test replays two saved examples without training or changing results. In an
-existing model environment:
-
-```sh
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[test]"
 ```
 
-Set `CERT_RECOVERY_V2_RUN` to a completed V2 bundle, then run:
-
 ```sh
-pytest tests/integration/test_v2_checkpoint.py -q
+# macOS / Linux
+source .venv/bin/activate
+python -m pip install -e ".[test]"
 ```
 
-Without that environment variable, this test skips.
+Optional extras (`remote`, `laptop`, `nvidia`) are defined in [pyproject.toml](pyproject.toml) if you run optional Hugging Face Space or local ML model scripts.
 
-## Research Direction / Future Work
+### 2. Run the full offline test suite
 
-Next steps are stronger independent models, confidence checked against actual
-accuracy, more realistic adversarial tests, stronger fault-tolerance evaluation,
-authenticated decision histories and larger experiments.
+```sh
+pytest tests -q
+```
 
-The [original project description](docs/PROJECT_PROPOSAL.md) is preserved separately.
-For further detail:
+### 3. Run offline reproducibility & verification scripts
 
-- [Prototype scope, limitations and measured results](docs/RESEARCH_PROTOTYPE.md)
-- [Architecture and API](docs/ARCHITECTURE.md)
-- [Data formats](docs/DATA.md)
-- [Model setup and advice](docs/MODEL.md)
-- [What counts as a dependency](docs/DEPENDENCY_TARGET.md)
+```sh
+# Regenerate seeded adjudication tables and verify saved benchmark artifacts offline
+python run_all.py --output-dir results/verify_tmp
+
+# Verify stale-certificate replay rejection across v1 -> v2 claim updates
+python scripts/run_stale_certificate_experiment.py --output-dir results/replay_tmp
+
+# Generate signed EventDAG logs, run tamper/rollback tests, and inspect a persisted run
+python scripts/run_provenance_tamper_experiment.py --output-dir results/provenance_tmp
+python scripts/verify_provenance.py \
+  --events results/provenance_tmp/persisted_run/events.jsonl \
+  --public-key results/provenance_tmp/persisted_run/public_key.hex \
+  --checkpoint results/provenance_tmp/persisted_run/checkpoint.json \
+  --query-artifact facts:evidence@1
+
+# Run the full offline synthetic benchmark suite against the hash-verified manifest
+python scripts/run_benchmark_evaluation.py \
+  --manifest datasets/benchmark_v1/frozen_evaluation_manifest.json \
+  --results-dir results/benchmark_tmp \
+  --run-offline
+```
+
+For opt-in live model runs (for example via Groq), copy `.env.example` to `.env`, set `GROQ_API_KEY`, and pass `--run-live` to [scripts/run_benchmark_evaluation.py](scripts/run_benchmark_evaluation.py) or configure [scripts/run_pilot_workflow.py](scripts/run_pilot_workflow.py).
+
+---
+
+## How It Works
+
+```text
+  Claim Input (10 typed fields across 4 role slices)
+         |
+         +--> [policy / evidence / risk / compliance]  (untrusted specialist proposers)
+         |
+         v
+  Schema & Source-Binding Validation
+         |   (missing / malformed / stale / conflicting output -> UNCERTAIN -> REVIEW)
+         v
+  Mandatory Rule Composition & Independent Verifier
+         |   (policy failed -> REJECT | procedural gap -> REVIEW | all valid -> APPROVE)
+         v
+  Ed25519 Signed EventDAG + Checkpoint Anchor
+         |   (tamper-evident causal log + certificate issued on verified bindings)
+         v
+  Source Fact Update (v1 -> v2)
+         |   (invalidate affected branch only -> re-run dirty specialist -> reuse valid v1 certs)
+         v
+  Updated Certified Decision
+```
+
+1. **Input slicing:** A claim is split into disjoint role inputs so each specialist sees only the fields for its contract (`coverage-v1`, `documents-v1`, `fraud-screen-v1`, `identity-consent-v1`).
+2. **Adjudication & validation:** Specialists return structured JSON proposals. Host code checks schemas, copied evidence fields, rule citations, and version hashes, mapping any fault to `UNCERTAIN`.
+3. **Independent verification:** Before committing a decision, `independent_verifier` re-computes domain obligations directly from source artifacts in the DAG.
+4. **Signed provenance:** Every step is appended to an Ed25519-signed `EventDAG` log paired with an external `checkpoint.json` to detect tampering, reordering, cross-run splicing, and history truncation.
+5. **Selective recovery:** When a claim field updates from `v1` to `v2`, `CertificateSystem` invalidates downstream nodes on that branch, re-runs only invalidated specialists, reuses untouched `v1` outputs, and issues an updated certificate.
+
+---
+
+## Limitations & Scope
+
+- **Synthetic benchmark domain:** All claim schemas and domain predicates represent a synthetic healthcare adjudication specification rather than live production insurance or clinical data.
+- **Offline defaults vs. opt-in live LLM runs:** The test suite and offline scripts use deterministic rule/contract backends so everything runs with zero network access or API cost. Live LLM evaluation requires explicit opt-in flags and an API key.
+- **CPU-only local execution:** Core tests, cryptographic provenance checks, and benchmark harnesses run locally on CPU without requiring a GPU.
+- **Single-writer provenance model:** Ed25519 signatures verify possession of the local writer's signing key, and detecting tail truncation requires supplying an independently retained `checkpoint.json` file (this is not a distributed Byzantine consensus system).
+- **Structural vs. free-text checks:** Host validation enforces exact structured decisions, evidence copies, rule references, and input hashes; verifying natural-language faithfulness inside free-text `reasoning_summary` strings remains outside automated checks.
+
+---
+
+## Documentation & Project Info
+
+- [Architecture & Data Contracts](docs/ARCHITECTURE.md)
+- [Frozen Decision Specification](docs/FROZEN_DECISION_SPEC_V1.md)
+- [Evaluation Protocol](docs/FROZEN_EVALUATION_PROTOCOL_V1.md)
+- [Evaluation Summary](docs/EVALUATION.md)
+- [Methodology](docs/METHODOLOGY.md)
+- [Models & Baselines](docs/MODELS.md)
+- [Reproducibility Guide](docs/REPRODUCIBILITY.md)
+
+**Package:** `certificate-recovery` (`0.1.0`) — see [pyproject.toml](pyproject.toml) for dependencies (`PyYAML`, `cryptography`, Python `>=3.11`). **Author:** Vaibhav Yadav. No separate repository license file is currently included.

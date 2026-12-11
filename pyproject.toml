@@ -7,7 +7,10 @@ name = "certificate-recovery"
 version = "0.1.0"
 description = "Deterministic foundation for dependency-aware certificate invalidation and recovery"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6.0,<7"]
+dependencies = [
+    "PyYAML>=6.0,<7",
+    "cryptography>=42.0",
+]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
@@ -15,6 +18,30 @@ remote = [
     "gradio-client==2.7.2",
     "huggingface-hub==2.1.1",
     "python-dotenv==1.2.4",
+]
+laptop = [
+    "torch>=2.0.0",
+    "transformers>=4.40.0",
+    "scikit-learn>=1.3.0",
+    "numpy>=1.24.0",
+    "matplotlib>=3.7.0",
+    "psutil>=5.9.0",
+    "pydantic>=2.0.0",
+]
+nvidia = [
+    "torch>=2.2.0",
+    "transformers>=4.45.0",
+    "accelerate>=0.30.0",
+    "peft>=0.10.0",
+    "bitsandbytes>=0.43.0",
+    "optuna>=3.5.0",
+    "scipy>=1.11.0",
+    "scikit-learn>=1.3.0",
+    "numpy>=1.24.0",
+    "matplotlib>=3.7.0",
+    "psutil>=5.9.0",
+    "pydantic>=2.0.0",
+    "wandb>=0.16.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -25,4 +52,10 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 markers = [
     "v2_checkpoint: opt-in, read-only inference using a private V2 run bundle",
+    "core: Deterministic foundation, DAG operations, cryptographic hashing, and certificate recovery",
+    "adjudication: Multi-agent insurance adjudication, consensus, specialist composition, and ablation",
+    "ml: Machine learning dependency prediction pipelines, data preparation, and empirical evaluation",
+    "slow: Tests with long execution duration or combinatorial generation",
+    "integration: Cross-system integration and model checkpoint replay tests",
+    "remote: Remote client and offline workflow replay tests",
 ]
