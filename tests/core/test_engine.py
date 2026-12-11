@@ -104,6 +104,40 @@ class EngineTests(unittest.TestCase):
         s.register_rebuilder("E", copy_value)
         self.assertEqual(s.execute_recovery(s.plan_pending_recovery()).status, "COMPLETE")
 
+    def test_recovery_rejects_incomplete_plan_before_any_mutation(self):
+        """A shortened plan must not report COMPLETE or perform partial rebuilds."""
+        s, d, e, q, c, a = make_system()
+        report = s.change_dependency("D", {"value": 7})
+        plan = s.plan_recovery(report)
+        epoch_before = s.epoch
+
+        incomplete = replace(plan, steps=plan.steps[:-1])
+        with self.assertRaisesRegex(ValueError, "issued by this system or has been modified"):
+            s.execute_recovery(incomplete)
+
+        out_of_order = replace(plan, steps=tuple(reversed(plan.steps)))
+        with self.assertRaisesRegex(ValueError, "issued by this system or has been modified"):
+            s.execute_recovery(out_of_order)
+
+        # Changing the scope as well as the steps cannot turn a partial plan into
+        # a newly authorized no-op plan.
+        forged_scope = replace(plan, affected_refs=(), steps=())
+        with self.assertRaisesRegex(ValueError, "issued by this system or has been modified"):
+            s.execute_recovery(forged_scope)
+
+        # Validation happens before any rebuilding or epoch mutation.
+        self.assertEqual(s.epoch, epoch_before)
+        self.assertEqual(s.latest("E").ref, e)
+        self.assertEqual(s.latest("Q").ref, q)
+        self.assertEqual(s.latest("A").ref, a)
+        self.assertEqual(s.certificate_status(c), S.INVALID)
+        self.assertFalse(s.is_valid(a))
+
+        # The engine-issued complete plan remains usable after the rejected attempts.
+        outcome = s.execute_recovery(s.plan_pending_recovery())
+        self.assertEqual(outcome.status, "COMPLETE")
+        self.assertTrue(s.is_valid(s.latest("A").ref))
+
     def test_budget_cannot_restore_unverified_decision(self):
         s, d, e, q, c, a = make_system()
         report = s.change_dependency("D", {"value": 7})

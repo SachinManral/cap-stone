@@ -149,6 +149,8 @@ class RecoveryPlan:
     steps: tuple[RecoveryStep, ...]
     budget_units: float | None
     analysis_cost_units: float
+    # The complete affected scope makes the plan independently checkable at execution time.
+    affected_refs: tuple[Ref, ...] = ()
 
     @property
     def estimated_cost_units(self) -> float:
