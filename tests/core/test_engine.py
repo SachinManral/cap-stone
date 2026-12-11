@@ -112,12 +112,18 @@ class EngineTests(unittest.TestCase):
         epoch_before = s.epoch
 
         incomplete = replace(plan, steps=plan.steps[:-1])
-        with self.assertRaisesRegex(ValueError, "affected scope or dependency order"):
+        with self.assertRaisesRegex(ValueError, "issued by this system or has been modified"):
             s.execute_recovery(incomplete)
 
         out_of_order = replace(plan, steps=tuple(reversed(plan.steps)))
-        with self.assertRaisesRegex(ValueError, "affected scope or dependency order"):
+        with self.assertRaisesRegex(ValueError, "issued by this system or has been modified"):
             s.execute_recovery(out_of_order)
+
+        # Changing the scope as well as the steps cannot turn a partial plan into
+        # a newly authorized no-op plan.
+        forged_scope = replace(plan, affected_refs=(), steps=())
+        with self.assertRaisesRegex(ValueError, "issued by this system or has been modified"):
+            s.execute_recovery(forged_scope)
 
         # Validation happens before any rebuilding or epoch mutation.
         self.assertEqual(s.epoch, epoch_before)
