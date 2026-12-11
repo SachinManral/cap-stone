@@ -337,8 +337,9 @@ def verify_composition_independently(
     2. Authoritative payload hashes (artifact integrity_valid, input bindings, EventDAG)
     3. Support references (declared DAG edges and EventDAG causal parent links)
     4. Rule specification version (role rules, composition-v1 contract, rule_references)
-    5. Validated obligation statuses (SAT/FAIL/UNK derived from authoritative facts)
-    6. Permitted final decision and gate under the configured precedence rules
+    5. Complete specialist assessment records, including diagnostic metadata
+    6. EventDAG provenance, procedural exceptions and advisory diagnostics
+    7. Permitted final decision and gate under the configured precedence rules
     """
     if precedence not in SUPPORTED_PRECEDENCE:
         return VerificationResult(False, f"Unsupported precedence mode: {precedence}")
@@ -407,7 +408,7 @@ def verify_composition_independently(
         agent_prov_refs: list[str] = []
 
         for role, agent_node in zip(ROLES, agent_nodes):
-            expected_rule, expected_obligation_name, expected_fact_keys = EXPECTED_ROLE_CONTRACTS[role]
+            expected_rule, _, expected_fact_keys = EXPECTED_ROLE_CONTRACTS[role]
 
             # 1 & 3: Support reference must bind exactly to facts:<role> DEPENDENCY in ancestry
             if len(agent_node.supports) != 1 or agent_node.supports[0].artifact_id != f"facts:{role}":
