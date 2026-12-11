@@ -339,7 +339,10 @@ class EngineTests(unittest.TestCase):
         # Historical versions remain immutable even after a subsequent invalidation.
         self.assertEqual(s.artifact(partially_restored_e).payload, {"value": 5})
 
-        outcome = s.execute_recovery(s.plan_recovery(latest_report))
+        plan = s.plan_recovery(latest_report)
+        step_ids = [step.ref.artifact_id for step in plan.steps]
+        self.assertLess(step_ids.index("E"), step_ids.index("Q"))
+        outcome = s.execute_recovery(plan)
 
         self.assertEqual(outcome.status, "COMPLETE")
         latest_d = s.latest("D")
