@@ -309,22 +309,64 @@ class CertificateSystem:
             self._epoch += 1
             return self._invalidate({ref}, reason)
 
+    def _recovery_steps_for_scope(self, affected_refs: tuple[Ref, ...]) -> tuple[RecoveryStep, ...]:
+        """Derive the complete, dependency-ordered work for an affected artifact scope."""
+        if not isinstance(affected_refs, tuple) or len(set(affected_refs)) != len(affected_refs):
+            raise ValueError("Recovery scope must be a unique tuple of artifact references")
+
+        affected = set(affected_refs)
+        for ref in affected:
+            try:
+                self._graph.get(ref)
+            except KeyError as error:
+                raise ValueError(f"Recovery scope contains an unknown artifact: {ref}") from error
+            if self._is_valid(ref):
+                raise ValueError(f"Recovery scope contains a valid artifact: {ref}")
+
+        # Every current descendant of an affected artifact must be represented. This
+        # prevents a shortened plan from reporting COMPLETE while leaving stale
+        # downstream artifacts outside the plan.
+        required_current = set()
+        for ref in affected:
+            if self._graph.latest_ref(ref.artifact_id) == ref:
+                required_current.add(ref)
+            required_current.update(
+                descendant for descendant in self._graph.descendants(ref)
+                if self._graph.latest_ref(descendant.artifact_id) == descendant
+            )
+        missing = required_current - affected
+        if missing:
+            refs = ", ".join(str(ref) for ref in sorted(missing))
+            raise ValueError(f"Recovery scope omits current affected descendants: {refs}")
+
+        current = {ref for ref in affected if self._graph.latest_ref(ref.artifact_id) == ref}
+        priorities = {
+            ref: sum(
+                self._graph.get(item).kind == ArtifactKind.DECISION
+                and self._graph.latest_ref(item.artifact_id) == item
+                for item in self._graph.descendants(ref)
+            )
+            for ref in current
+        }
+        order = self._graph.topological_order(
+            current,
+            lambda ref: (-priorities[ref], self._graph.get(ref).cost_units, str(ref)),
+        )
+        return tuple(
+            RecoveryStep(ref, self._graph.get(ref).kind, self._graph.get(ref).cost_units, priorities[ref])
+            for ref in order
+            if self._graph.get(ref).kind not in {ArtifactKind.DEPENDENCY, ArtifactKind.VERIFICATION}
+        )
+
     def plan_recovery(self, report: ImpactReport, budget_units: float | None = None) -> RecoveryPlan:
         with self._lock:
             if report.epoch != self._epoch:
                 raise ValueError("Impact report is stale")
             if budget_units is not None and (not isfinite(budget_units) or budget_units < 0):
                 raise ValueError("Budget must be finite and nonnegative")
-            current = {ref for ref in report.affected if self._graph.latest_ref(ref.artifact_id) == ref}
-            priorities = {ref: sum(self._graph.get(item).kind == ArtifactKind.DECISION
-                                  and self._graph.latest_ref(item.artifact_id) == item
-                                  for item in self._graph.descendants(ref)) for ref in current}
-            order = self._graph.topological_order(current, lambda ref: (-priorities[ref],
-                                                                       self._graph.get(ref).cost_units, str(ref)))
-            steps = tuple(RecoveryStep(ref, self._graph.get(ref).kind, self._graph.get(ref).cost_units,
-                                       priorities[ref]) for ref in order
-                          if self._graph.get(ref).kind not in {ArtifactKind.DEPENDENCY, ArtifactKind.VERIFICATION})
-            plan = RecoveryPlan(self._epoch, steps, budget_units, self.analysis_cost_units)
+            affected_refs = tuple(sorted(set(report.affected)))
+            steps = self._recovery_steps_for_scope(affected_refs)
+            plan = RecoveryPlan(self._epoch, steps, budget_units, self.analysis_cost_units, affected_refs)
             self._journal.append("recovery_planned", asdict(plan))
             return plan
 
@@ -344,6 +386,9 @@ class CertificateSystem:
                     or (plan.budget_units is not None and
                         (not isfinite(plan.budget_units) or plan.budget_units < 0))):
                 raise ValueError("Invalid recovery plan configuration")
+            expected_steps = self._recovery_steps_for_scope(plan.affected_refs)
+            if plan.steps != expected_steps:
+                raise ValueError("Recovery plan steps do not match its affected scope or dependency order")
             for step in plan.steps:
                 node = self._graph.get(step.ref)
                 if (step.ref != self._graph.latest_ref(step.ref.artifact_id)
