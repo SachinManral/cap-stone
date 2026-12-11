@@ -312,3 +312,20 @@ def test_independent_verifier_rejects_unknown_round_payload_fields():
     )
     assert not result.passed
     assert result.reason == "Composition round payload schema mismatch"
+
+
+def test_independent_verifier_accepts_signed_eventdag_artifact_bindings():
+    """Signed EventDAG records must carry and satisfy exact artifact/version bindings."""
+    from cert_recovery.adjudication.ledger import Ed25519EventSigner
+
+    workflow = SpecialistCompositionAdjudication(
+        InsuranceClaim(),
+        signer=Ed25519EventSigner.generate(),
+    )
+    round_ref = workflow.system.latest("round").ref
+    result = independent_verifier.verify_composition_independently(
+        workflow.system.artifact(round_ref),
+        workflow.system.provenance(round_ref),
+        workflow.ledger,
+    )
+    assert result.passed is True, result.reason
