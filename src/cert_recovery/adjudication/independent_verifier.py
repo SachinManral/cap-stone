@@ -294,6 +294,20 @@ def _expected_advisory_consensus(
         "agreed_with_composed": diagnostic_candidate == composed_decision,
     }
 
+
+def _event_artifact_binding_matches(event: dict[str, Any], ref: Any, *, required: bool) -> bool:
+    """Check event-to-artifact metadata when the EventDAG format carries it.
+
+    Signed EventDAG records must bind the exact artifact reference and version.
+    The legacy unsigned record format omits both fields, so it remains supported;
+    partially populated or mismatched metadata is rejected in either format.
+    """
+    event_ref = event.get("artifact_ref")
+    event_version = event.get("artifact_version")
+    if event_ref is None and event_version is None:
+        return not required
+    return event_ref == str(ref) and event_version == ref.to_dict()
+
 def _expected_composition_decision(
     obligations: dict[str, str],
     precedence: str,
@@ -474,8 +488,9 @@ def verify_composition_independently(
             if (
                 agent_event.get("event_type") != "specialist_assessment"
                 or agent_event.get("agent_id") != f"{role}_agent"
-                or agent_event.get("artifact_ref") != str(agent_node.ref)
-                or agent_event.get("artifact_version") != agent_node.ref.to_dict()
+                or not _event_artifact_binding_matches(
+                    agent_event, agent_node.ref, required=getattr(ledger, "signer", None) is not None
+                )
                 or canonical_json(agent_event.get("payload")) != canonical_json(expected_spec)
             ):
                 return VerificationResult(False, f"Specialist assessment event binding mismatch for {role}")
@@ -483,8 +498,9 @@ def verify_composition_independently(
             trace = ledger.trace(prov_ref)
             if not any(
                 e.get("event_type") == "input_received"
-                and e.get("artifact_ref") == str(source_node.ref)
-                and e.get("artifact_version") == source_node.ref.to_dict()
+                and _event_artifact_binding_matches(
+                    e, source_node.ref, required=getattr(ledger, "signer", None) is not None
+                )
                 and e.get("payload", {}).get("binding") == authoritative_binding
                 for e in trace
             ):
@@ -492,8 +508,9 @@ def verify_composition_independently(
             if not any(
                 e.get("event_type") == "agent_output"
                 and e.get("agent_id") == f"{role}_agent"
-                and e.get("artifact_ref") == str(agent_node.ref)
-                and e.get("artifact_version") == agent_node.ref.to_dict()
+                and _event_artifact_binding_matches(
+                    e, agent_node.ref, required=getattr(ledger, "signer", None) is not None
+                )
                 and e.get("payload") == agent_payload.get("raw_output")
                 for e in trace
             ):
