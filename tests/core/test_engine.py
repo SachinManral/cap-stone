@@ -1,7 +1,7 @@
 import copy
 import unittest
-from threading import Event, Thread, current_thread
 from dataclasses import replace
+from threading import Event, Thread, current_thread
 
 from cert_recovery import ArtifactKind as K, CertificateStatus as S, CertificateSystem, VerificationResult
 from cert_recovery.provenance import AuditJournal
