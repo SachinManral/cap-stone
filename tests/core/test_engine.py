@@ -1,6 +1,7 @@
 import copy
 import unittest
 from dataclasses import replace
+from threading import Event, Thread, current_thread
 
 from cert_recovery import ArtifactKind as K, CertificateStatus as S, CertificateSystem, VerificationResult
 from cert_recovery.provenance import AuditJournal
@@ -266,3 +267,182 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(AuditJournal.verify(original[:-1]))
         self.assertFalse(AuditJournal.verify(original[:-1], checkpoint))
         self.assertEqual(s.audit_export(), original)
+
+
+    def test_partial_recovery_resumes_after_transient_rebuilder_failure(self):
+        """A failed step must leave prior work safe and allow the remaining work to resume."""
+        s, d, e, q, c, a = make_system()
+        original_q_rebuilder = s._recipes["Q"]
+        calls = 0
+
+        def fail_once(previous, supports):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated transient interruption")
+            return original_q_rebuilder(previous, supports)
+
+        s._recipes["Q"] = fail_once
+        report = s.change_dependency("D", {"value": 7})
+        first = s.execute_recovery(s.plan_recovery(report))
+
+        self.assertEqual(first.status, "PARTIAL")
+        self.assertEqual(first.restored, (s.latest("E").ref,))
+        self.assertEqual(s.latest("E").payload, {"value": 7})
+        self.assertEqual(s.latest("Q").ref, q)
+        self.assertEqual(dict(first.blocked)["Q"], "simulated transient interruption")
+        self.assertFalse(s.is_valid(s.latest("A").ref))
+
+        resumed = s.execute_recovery(s.plan_pending_recovery())
+
+        self.assertEqual(resumed.status, "COMPLETE")
+        self.assertEqual(calls, 2)
+        latest_e = s.latest("E")
+        latest_q = s.latest("Q")
+        latest_c = s.latest("C")
+        latest_a = s.latest("A")
+        self.assertEqual(latest_e.payload, {"value": 7})
+        self.assertEqual(latest_q.payload, {"value": 7})
+        self.assertEqual(latest_q.supports, (latest_e.ref,))
+        self.assertEqual(s.certificate(latest_c.ref).subject, latest_q.ref)
+        self.assertEqual(latest_a.supports, (latest_c.ref,))
+        self.assertTrue(s.is_valid(latest_a.ref))
+        self.assertTrue(AuditJournal.verify(s.audit_export(), s.checkpoint()))
+
+    def test_repeated_source_changes_after_partial_recovery_use_latest_lineage(self):
+        """A later invalidation must supersede any intermediate partial restoration."""
+        s, d, e, q, c, a = make_system()
+        original_q_rebuilder = s._recipes["Q"]
+        calls = 0
+
+        def fail_once(previous, supports):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated transient interruption")
+            return original_q_rebuilder(previous, supports)
+
+        s._recipes["Q"] = fail_once
+        interrupted = s.execute_recovery(
+            s.plan_recovery(s.change_dependency("D", {"value": 5}))
+        )
+        self.assertEqual(interrupted.status, "PARTIAL")
+        partially_restored_e = s.latest("E").ref
+        self.assertEqual(s.artifact(partially_restored_e).payload, {"value": 5})
+
+        latest_report = None
+        for value in (6, 7, 8):
+            latest_report = s.change_dependency("D", {"value": value})
+
+        self.assertIsNotNone(latest_report)
+        self.assertFalse(s.is_valid(partially_restored_e))
+        # Historical versions remain immutable even after a subsequent invalidation.
+        self.assertEqual(s.artifact(partially_restored_e).payload, {"value": 5})
+
+        plan = s.plan_recovery(latest_report)
+        step_ids = [step.ref.artifact_id for step in plan.steps]
+        self.assertLess(step_ids.index("E"), step_ids.index("Q"))
+        outcome = s.execute_recovery(plan)
+
+        self.assertEqual(outcome.status, "COMPLETE")
+        latest_d = s.latest("D")
+        latest_e = s.latest("E")
+        latest_q = s.latest("Q")
+        latest_c = s.latest("C")
+        latest_a = s.latest("A")
+        self.assertEqual(latest_d.payload, {"value": 8})
+        self.assertEqual(latest_e.payload, {"value": 8})
+        self.assertEqual(latest_e.supports, (latest_d.ref,))
+        self.assertEqual(latest_q.payload, {"value": 8})
+        self.assertEqual(latest_q.supports, (latest_e.ref,))
+        self.assertEqual(s.certificate(latest_c.ref).subject, latest_q.ref)
+        self.assertEqual(latest_a.supports, (latest_c.ref,))
+        self.assertEqual(s.certificate_status(c), S.SUPERSEDED)
+        self.assertTrue(s.is_valid(latest_a.ref))
+        self.assertTrue(AuditJournal.verify(s.audit_export(), s.checkpoint()))
+
+
+    def test_concurrent_dependency_change_waits_for_recovery_lock(self):
+        """A concurrent source update must serialize after an in-flight recovery."""
+        s, d, e, q, c, a = make_system()
+        rebuild_entered = Event()
+        allow_rebuild = Event()
+        mutation_attempted = Event()
+        mutation_acquired = Event()
+        mutation_finished = Event()
+        underlying_lock = s._lock
+        mutation_thread_name = "recovery-dependency-mutation"
+
+        class ObservedLock:
+            def __enter__(self):
+                is_mutation = current_thread().name == mutation_thread_name
+                if is_mutation:
+                    mutation_attempted.set()
+                underlying_lock.acquire()
+                if is_mutation:
+                    mutation_acquired.set()
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                underlying_lock.release()
+
+        s._lock = ObservedLock()
+        original_e_rebuilder = s._recipes["E"]
+
+        def pause_rebuilder(previous, supports):
+            rebuild_entered.set()
+            if not allow_rebuild.wait(timeout=5):
+                raise TimeoutError("recovery test was not released")
+            return original_e_rebuilder(previous, supports)
+
+        s._recipes["E"] = pause_rebuilder
+        plan = s.plan_recovery(s.change_dependency("D", {"value": 7}))
+        results = {}
+        errors = []
+
+        def run_recovery():
+            try:
+                results["recovery"] = s.execute_recovery(plan)
+            except Exception as error:
+                errors.append(error)
+
+        def change_dependency():
+            try:
+                results["mutation"] = s.change_dependency("D", {"value": 8})
+            except Exception as error:
+                errors.append(error)
+            finally:
+                mutation_finished.set()
+
+        recovery_thread = Thread(target=run_recovery, name="recovery-worker")
+        mutation_thread = Thread(target=change_dependency, name=mutation_thread_name)
+        recovery_thread.start()
+        self.assertTrue(rebuild_entered.wait(timeout=5))
+
+        try:
+            mutation_thread.start()
+            self.assertTrue(mutation_attempted.wait(timeout=5))
+            # The mutation has reached the shared lock but cannot acquire it
+            # while recovery is still rebuilding under that same lock.
+            self.assertFalse(mutation_acquired.is_set())
+            self.assertEqual(s.latest("D").payload, {"value": 7})
+        finally:
+            allow_rebuild.set()
+            recovery_thread.join(timeout=5)
+            if mutation_thread.ident is not None:
+                mutation_thread.join(timeout=5)
+
+        self.assertFalse(recovery_thread.is_alive())
+        self.assertFalse(mutation_thread.is_alive())
+        self.assertFalse(errors)
+        self.assertTrue(mutation_acquired.is_set())
+        self.assertTrue(mutation_finished.is_set())
+        self.assertEqual(results["recovery"].status, "COMPLETE")
+        self.assertEqual(s.latest("D").payload, {"value": 8})
+        # The later mutation correctly invalidates the recovery result.
+        self.assertFalse(s.is_valid(s.latest("A").ref))
+
+        resumed = s.execute_recovery(s.plan_pending_recovery())
+        self.assertEqual(resumed.status, "COMPLETE")
+        self.assertEqual(s.latest("Q").payload, {"value": 8})
+        self.assertTrue(s.is_valid(s.latest("A").ref))
